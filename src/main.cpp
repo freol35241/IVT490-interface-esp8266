@@ -375,6 +375,9 @@ uint32_t serial_overflows = 0;
 // Sentences parse_serial refused: too few fields (a fragment ended by the
 // read's timeout), or more than 37. The previous state stands.
 uint32_t serial_rejects = 0;
+// Times SoftwareSerial reported bytes dropped for want of buffer: what
+// destroyed sentences before its buffers were sized for one. Expect 0.
+uint32_t serial_rx_overflows = 0;
 
 void setup()
 {
@@ -389,7 +392,13 @@ void setup()
   // IVT490 serial connection
   // Baud rate = 9600
   // IVT490 should output every 60th second
-  ivtSerial.begin(9600);
+  // Buffers for a whole sentence (205 bytes, ~1,040 edges) arriving while the
+  // loop is busy. EspSoftwareSerial's defaults hold 64 bytes, decoded from
+  // the edges only when the loop reads, and drop the rest silently: a loop
+  // busy for more than ~67 ms while a sentence arrived lost its tail. The
+  // state publish (serializing, and DEBUG logging at 115200 baud) keeps it
+  // busy far longer. Costs ~6.4 kB of heap.
+  ivtSerial.begin(9600, SWSERIAL_8N1, IVT490_SERIAL_RX, -1, false, 256, 1536);
   ivtSerial.setTimeout(1000); // the sentence read's silence limit; Stream's default, stated
 
   // Attach wifi handlers
@@ -447,6 +456,11 @@ void setup()
                   {
                     size_t n = ivtSerial.readBytesUntil('\n', serial_line, sizeof(serial_line) - 1);
                     serial_line[n] = '\0';
+                    if (ivtSerial.overflow()) // reads and clears the flag
+                    {
+                      serial_rx_overflows++;
+                      LOG_ERROR("SoftwareSerial dropped bytes: its buffer was full");
+                    }
                     if (n == sizeof(serial_line) - 1)
                     {
                       // Filled without a newline: not a sentence. The rest of
