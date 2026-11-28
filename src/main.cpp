@@ -30,11 +30,33 @@
 #define OTA_USERNAME "admin"
 #endif
 
+// Connection settings. Each can be overridden in config.h.
+#ifndef MQTT_RECONNECT_INTERVAL
+#define MQTT_RECONNECT_INTERVAL 5000 // milliseconds between connection attempts
+#endif
+// Restart if Wi-Fi or MQTT has been down this long. Checked from loop() with
+// millis(), so it does not depend on the ReactESP scheduler.
+#ifndef CONNECTIVITY_WATCHDOG_TIMEOUT
+#define CONNECTIVITY_WATCHDOG_TIMEOUT (5UL * 60 * 1000) // milliseconds
+#endif
+// The daily restart, checked from loop() as well.
+#ifndef DAILY_RESTART_INTERVAL
+#define DAILY_RESTART_INTERVAL (24UL * 3600 * 1000) // milliseconds
+#endif
+
 
 reactesp::ReactESP app;
 
 AsyncMqttClient mqttClient;
-Ticker mqttReconnectTimer;
+
+// True from the moment the subscriptions are queued after a connect until the
+// next disconnect. Nothing is published outside it, so a state burst can never
+// start on a connection that is still being set up or already gone (#29).
+bool mqtt_ready = false;
+
+// Connection bookkeeping
+uint32_t last_mqtt_attempt = 0;
+uint32_t last_connected = 0;
 
 ESP8266WebServer httpServer(80);
 ESP8266HTTPUpdateServer httpUpdater;
@@ -69,23 +91,34 @@ void connectToWifi()
   WiFi.begin(WIFI_SSID, WIFI_PW);
 }
 
-void connectToMqtt()
-{
-  LOG_INFO("Connecting to MQTT...");
-  mqttClient.connect();
-}
-
 void onWifiConnect(const WiFiEventStationModeGotIP &event)
 {
   LOG_INFO("Connected to Wi-Fi.");
-  connectToMqtt();
+  last_mqtt_attempt = 0; // connect to MQTT at the next loop() rather than waiting
 }
 
 void onWifiDisconnect(const WiFiEventStationModeDisconnected &event)
 {
   LOG_INFO("Disconnected from Wi-Fi.");
-  mqttReconnectTimer.detach(); // ensure we don't reconnect to MQTT while reconnecting to Wi-Fi
   wifiReconnectTimer.once(2, connectToWifi);
+}
+
+// Publish one message, or report that it was not queued. AsyncMqttClient
+// refuses a publish (returns 0) when not connected, when its send queue is
+// full or when heap is short; the caller stops its burst there instead of
+// pushing the rest into a full queue (#29).
+bool mqtt_publish(const char *topic, const char *payload)
+{
+  if (!mqtt_ready)
+  {
+    return false;
+  }
+  if (mqttClient.publish(topic, 0, false, payload) == 0)
+  {
+    LOG_ERROR("Publish refused (queue full or low heap): ", topic);
+    return false;
+  }
+  return true;
 }
 
 void onMqttConnect(bool sessionPresent)
@@ -96,16 +129,14 @@ void onMqttConnect(bool sessionPresent)
   mqttClient.subscribe((MQTT_BASE_TOPIC + "/controller/set/indoor_temperature_actual").c_str(), 0);
   mqttClient.subscribe((MQTT_BASE_TOPIC + "/controller/set/outdoor_temperature_offset").c_str(), 0);
   mqttClient.subscribe((MQTT_BASE_TOPIC + "/controller/set/operating_mode").c_str(), 0);
+  mqtt_ready = true;
 }
 
+// loop() reconnects (maintain_connectivity), not this callback.
 void onMqttDisconnect(AsyncMqttClientDisconnectReason reason)
 {
+  mqtt_ready = false;
   LOG_INFO("Disconnected from MQTT.");
-
-  if (WiFi.isConnected())
-  {
-    mqttReconnectTimer.once(2, connectToMqtt);
-  }
 }
 
 void onMqttSubscribe(uint16_t packetId, uint8_t qos)
@@ -201,7 +232,9 @@ void onMqttPublish(uint16_t packetId)
   LOG_ERROR("  packetId: ", packetId);
 }
 
-void publish_json_object(String &topic, const JsonObject root)
+// Returns false at the first publish that was not queued; the rest of the
+// burst is then skipped until the next interval.
+bool publish_json_object(String &topic, const JsonObject root)
 {
   // Publish the whole state as a single JSON blob
   String json;
@@ -209,11 +242,10 @@ void publish_json_object(String &topic, const JsonObject root)
 
   LOG_DEBUG(json);
 
-  mqttClient.publish(
-      (topic).c_str(),
-      0,
-      false,
-      json.c_str());
+  if (!mqtt_publish(topic.c_str(), json.c_str()))
+  {
+    return false;
+  }
 
   // Publish on individual topics
   for (auto pair : root)
@@ -225,16 +257,19 @@ void publish_json_object(String &topic, const JsonObject root)
     auto subtopic = (topic + String("/") + key);
 
     if (value.is<JsonObject>()){
-      publish_json_object(subtopic, value);
+      if (!publish_json_object(subtopic, value))
+      {
+        return false;
+      }
       continue;
     }
 
-    mqttClient.publish(
-        subtopic.c_str(),
-        0,
-        false,
-        value.as<String>().c_str());
+    if (!mqtt_publish(subtopic.c_str(), value.as<String>().c_str()))
+    {
+      return false;
+    }
   }
+  return true;
 }
 
 void setup()
@@ -266,7 +301,7 @@ void setup()
 
   mqttClient.setCredentials(MQTT_USER, MQTT_PW);
 
-  // Connect to wifi and subsequently to mqtt broker
+  // Connect to wifi; loop() connects to the broker once Wi-Fi is up
   connectToWifi();
 
   // Configure controller
@@ -307,11 +342,7 @@ void setup()
                     LOG_INFO("Received serial data from IVT490:", raw);
 
                     LOG_INFO("Publishing raw output to MQTT broker...");
-                    mqttClient.publish(
-                        (MQTT_BASE_TOPIC + String("/ivt490/raw")).c_str(),
-                        0,
-                        false,
-                        raw.c_str());
+                    mqtt_publish((MQTT_BASE_TOPIC + String("/ivt490/raw")).c_str(), raw.c_str());
 
                     if (parse_serial(raw, app_state.ivt490.serial) < 0)
                     {
@@ -326,13 +357,21 @@ void setup()
                       LOG_INFO("Serial connection to IVT490 initialized correctly, enabling state publishing");
                       app.onRepeat(GENERAL_STATE_PUBLISH_INTERVAL, []
                                   {
+                                      if (!mqtt_ready)
+                                      {
+                                        return;
+                                      }
+
                                       LOG_INFO("Publishing to MQTT broker...");
 
                                       // IVT490 state
                                       auto doc = app_state.ivt490.serialize();
                                       auto topic = MQTT_BASE_TOPIC + String("/ivt490/state");
                                       auto object = doc.as<JsonObject>();
-                                      publish_json_object(topic, object);
+                                      if (!publish_json_object(topic, object))
+                                      {
+                                        return;
+                                      }
 
                                       doc.clear();
 
@@ -359,13 +398,45 @@ void setup()
                ArduinoOTA.handle();
                httpServer.handleClient(); });
 
-  // Reset once a day to avoid mysterious fails...
-  app.onDelay(24 * 3600 * 1000, ESP.restart);
-
   LOG_INFO("Setup complete, waiting for serial connection to IVT490 to initialize...");
+}
+
+// The MQTT connection and both restarts live here rather than in ReactESP
+// callbacks or Tickers. On 2026-10-31 the board dropped off the network for
+// 17.7 h and its scheduled daily restart (an onDelay) never fired; these
+// checks need nothing but loop() running and millis(). connect() returns at
+// once and does nothing while a connection is already being set up.
+void maintain_connectivity()
+{
+  uint32_t now = millis();
+
+  if (WiFi.isConnected() && !mqttClient.connected() &&
+      (last_mqtt_attempt == 0 || now - last_mqtt_attempt >= MQTT_RECONNECT_INTERVAL))
+  {
+    last_mqtt_attempt = now;
+    LOG_INFO("Connecting to MQTT...");
+    mqttClient.connect();
+  }
+
+  if (WiFi.isConnected() && mqttClient.connected())
+  {
+    last_connected = now;
+  }
+  else if (now - last_connected >= CONNECTIVITY_WATCHDOG_TIMEOUT)
+  {
+    LOG_ERROR("Wi-Fi or MQTT down beyond the watchdog timeout, restarting");
+    ESP.restart();
+  }
+
+  // Reset once a day to avoid mysterious fails...
+  if (now >= DAILY_RESTART_INTERVAL)
+  {
+    ESP.restart();
+  }
 }
 
 void loop()
 {
+  maintain_connectivity();
   app.tick();
 }
