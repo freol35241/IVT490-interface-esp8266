@@ -54,6 +54,10 @@ AsyncMqttClient mqttClient;
 // start on a connection that is still being set up or already gone (#29).
 bool mqtt_ready = false;
 
+// Topic prefix, built once. MQTT_BASE_TOPIC is a String in config.h; copying
+// it here keeps config.h unchanged.
+char base_topic[96];
+
 // Connection bookkeeping
 uint32_t last_mqtt_attempt = 0;
 uint32_t last_connected = 0;
@@ -121,14 +125,21 @@ bool mqtt_publish(const char *topic, const char *payload)
   return true;
 }
 
+void subscribe(const char *suffix)
+{
+  char topic[160];
+  snprintf(topic, sizeof(topic), "%s%s", base_topic, suffix);
+  mqttClient.subscribe(topic, 0);
+}
+
 void onMqttConnect(bool sessionPresent)
 {
   LOG_INFO("Connected to MQTT.");
-  mqttClient.subscribe((MQTT_BASE_TOPIC + "/controller/set/feed_temperature_target").c_str(), 0);
-  mqttClient.subscribe((MQTT_BASE_TOPIC + "/controller/set/indoor_temperature_target").c_str(), 0);
-  mqttClient.subscribe((MQTT_BASE_TOPIC + "/controller/set/indoor_temperature_actual").c_str(), 0);
-  mqttClient.subscribe((MQTT_BASE_TOPIC + "/controller/set/outdoor_temperature_offset").c_str(), 0);
-  mqttClient.subscribe((MQTT_BASE_TOPIC + "/controller/set/operating_mode").c_str(), 0);
+  subscribe("/controller/set/feed_temperature_target");
+  subscribe("/controller/set/indoor_temperature_target");
+  subscribe("/controller/set/indoor_temperature_actual");
+  subscribe("/controller/set/outdoor_temperature_offset");
+  subscribe("/controller/set/operating_mode");
   mqtt_ready = true;
 }
 
@@ -232,39 +243,85 @@ void onMqttPublish(uint16_t packetId)
   LOG_ERROR("  packetId: ", packetId);
 }
 
+// The whole-document blob for each object. Static so it is not a fresh heap
+// allocation every publish interval; it must hold the largest blob, the
+// /ivt490/state document.
+#ifndef STATE_JSON_BUFFER_SIZE
+#define STATE_JSON_BUFFER_SIZE 2048
+#endif
+char json_buffer[STATE_JSON_BUFFER_SIZE];
+uint32_t oversize_skips = 0;
+
+// One document for both state publishes, which run one after the other.
+// Static for the same reason: it replaces a 4096- and a 1024-byte heap
+// allocation every GENERAL_STATE_PUBLISH_INTERVAL. Sized from the members
+// the serializers write, with headroom; a fill that overflows is skipped and
+// counted in oversize_skips rather than published short.
+constexpr size_t STATE_DOC_CAPACITY =
+    2 * JSON_OBJECT_SIZE(IVT490::State::STATE_DOC_SLOTS > Controller::STATE_DOC_SLOTS
+                             ? IVT490::State::STATE_DOC_SLOTS
+                             : Controller::STATE_DOC_SLOTS);
+StaticJsonDocument<STATE_DOC_CAPACITY> state_doc;
+size_t state_doc_peak = 0; // largest memoryUsage() seen
+
+// Publish `root` as one JSON blob on `topic`, then each leaf on its own
+// subtopic, recursing into nested objects (which also get their own blob).
+// The topic tree and the payload text are unchanged from the String-based
+// version: serializeJson() of a number or bool gives the same text as
+// JsonVariant::as<String>() did.
+//
+// `topic` is a buffer of `capacity` bytes; subtopics are appended in place
+// and the original length restored afterwards, so no String is built.
 // Returns false at the first publish that was not queued; the rest of the
 // burst is then skipped until the next interval.
-bool publish_json_object(String &topic, const JsonObject root)
+bool publish_json_object(char *topic, size_t capacity, const JsonObject root)
 {
   // Publish the whole state as a single JSON blob
-  String json;
-  serializeJson(root, json);
-
-  LOG_DEBUG(json);
-
-  if (!mqtt_publish(topic.c_str(), json.c_str()))
+  if (measureJson(root) < sizeof(json_buffer))
   {
-    return false;
+    serializeJson(root, json_buffer, sizeof(json_buffer));
+    LOG_DEBUG(json_buffer);
+    if (!mqtt_publish(topic, json_buffer))
+    {
+      return false;
+    }
+  }
+  else
+  {
+    oversize_skips++;
+    LOG_ERROR("Skipping JSON blob larger than its buffer on topic: ", topic);
   }
 
   // Publish on individual topics
+  size_t topic_len = strlen(topic);
+  char value_text[32];
   for (auto pair : root)
   {
-    auto key = pair.key().c_str();
+    const char *key = pair.key().c_str();
     auto value = pair.value();
-    LOG_DEBUG(key, value.as<String>());
 
-    auto subtopic = (topic + String("/") + key);
-
-    if (value.is<JsonObject>()){
-      if (!publish_json_object(subtopic, value))
-      {
-        return false;
-      }
+    int written = snprintf(topic + topic_len, capacity - topic_len, "/%s", key);
+    if (written < 0 || (size_t)written >= capacity - topic_len)
+    {
+      topic[topic_len] = '\0';
+      LOG_ERROR("Subtopic too long, skipped: ", key);
       continue;
     }
 
-    if (!mqtt_publish(subtopic.c_str(), value.as<String>().c_str()))
+    bool ok;
+    if (value.is<JsonObject>())
+    {
+      ok = publish_json_object(topic, capacity, value.as<JsonObject>());
+    }
+    else
+    {
+      serializeJson(value, value_text, sizeof(value_text));
+      LOG_DEBUG(key, value_text);
+      ok = mqtt_publish(topic, value_text);
+    }
+
+    topic[topic_len] = '\0';
+    if (!ok)
     {
       return false;
     }
@@ -272,9 +329,35 @@ bool publish_json_object(String &topic, const JsonObject root)
   return true;
 }
 
+bool publish_state_doc(char *topic, size_t capacity)
+{
+  state_doc_peak = max(state_doc_peak, state_doc.memoryUsage());
+  if (state_doc.overflowed())
+  {
+    oversize_skips++;
+    LOG_ERROR("State document overflowed, skipped: ", topic);
+    return true; // nothing was refused; the next document can still go
+  }
+  return publish_json_object(topic, capacity, state_doc.as<JsonObject>());
+}
+
+// One IVT490 sentence. The read BLOCKS until the newline, or until 1 s
+// without a byte, as readStringUntil() did before this buffer replaced its
+// String: the loop is held while a sentence arrives (~0.2 s at 9600 baud),
+// and a sentence cut short by lost bytes ends at the timeout as a fragment,
+// which parse_serial refuses. It is never kept to be glued to the next
+// sentence, 60 s later.
+#ifndef SERIAL_LINE_BUFFER_SIZE
+#define SERIAL_LINE_BUFFER_SIZE 512
+#endif
+char serial_line[SERIAL_LINE_BUFFER_SIZE];
+uint32_t serial_overflows = 0;
+
 void setup()
 {
   Serial.begin(115200);
+
+  strlcpy(base_topic, String(MQTT_BASE_TOPIC).c_str(), sizeof(base_topic));
 
   // Disable vacation mode on boot
   pinMode(IVT490_EXT_IN_RELAY_PIN, OUTPUT);
@@ -284,6 +367,7 @@ void setup()
   // Baud rate = 9600
   // IVT490 should output every 60th second
   ivtSerial.begin(9600);
+  ivtSerial.setTimeout(1000); // the sentence read's silence limit; Stream's default, stated
 
   // Attach wifi handlers
   wifiConnectHandler = WiFi.onStationModeGotIP(onWifiConnect);
@@ -338,11 +422,23 @@ void setup()
   // Serial listener to IVT490
   app.onAvailable(ivtSerial, []()
                   {
-                    auto raw = ivtSerial.readStringUntil('\n');
+                    size_t n = ivtSerial.readBytesUntil('\n', serial_line, sizeof(serial_line) - 1);
+                    serial_line[n] = '\0';
+                    if (n == sizeof(serial_line) - 1)
+                    {
+                      // Filled without a newline: not a sentence. The rest of
+                      // the line is read, and refused, as the next one.
+                      serial_overflows++;
+                      LOG_ERROR("Serial line from IVT490 longer than its buffer, dropped");
+                      return;
+                    }
+                    const char *raw = serial_line;
                     LOG_INFO("Received serial data from IVT490:", raw);
 
                     LOG_INFO("Publishing raw output to MQTT broker...");
-                    mqtt_publish((MQTT_BASE_TOPIC + String("/ivt490/raw")).c_str(), raw.c_str());
+                    char raw_topic[160];
+                    snprintf(raw_topic, sizeof(raw_topic), "%s/ivt490/raw", base_topic);
+                    mqtt_publish(raw_topic, raw);
 
                     if (parse_serial(raw, app_state.ivt490.serial) < 0)
                     {
@@ -363,23 +459,20 @@ void setup()
                                       }
 
                                       LOG_INFO("Publishing to MQTT broker...");
+                                      char topic[160];
 
                                       // IVT490 state
-                                      auto doc = app_state.ivt490.serialize();
-                                      auto topic = MQTT_BASE_TOPIC + String("/ivt490/state");
-                                      auto object = doc.as<JsonObject>();
-                                      if (!publish_json_object(topic, object))
+                                      app_state.ivt490.serialize(state_doc);
+                                      snprintf(topic, sizeof(topic), "%s/ivt490/state", base_topic);
+                                      if (!publish_state_doc(topic, sizeof(topic)))
                                       {
                                         return;
                                       }
 
-                                      doc.clear();
-
                                       // Controller state
-                                      doc = controller.serialize();
-                                      topic = MQTT_BASE_TOPIC + String("/controller/state");
-                                      object = doc.as<JsonObject>();
-                                      publish_json_object(topic, object);
+                                      controller.serialize(state_doc);
+                                      snprintf(topic, sizeof(topic), "%s/controller/state", base_topic);
+                                      publish_state_doc(topic, sizeof(topic));
                                       });
                     }
 
