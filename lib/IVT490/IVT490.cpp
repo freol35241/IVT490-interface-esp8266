@@ -79,7 +79,16 @@ namespace IVT490
     // Fields are read in place, by pointer, so a sentence costs no heap.
     // atof/atol stop at the ';' that ends a field, which makes them give
     // exactly what String::toFloat/toInt (atof/atol) gave on the copied
-    // substring. Accepted input is unchanged too: at least 36 separators.
+    // substring.
+    //
+    // A sentence has EXACTLY 36 separators; more is refused (returns -2).
+    // When the software serial loses a burst of bytes that includes a
+    // newline, the tail of one sentence is glued to the next, and every
+    // field after the cut takes a value from the start of the next sentence:
+    // electricity_supplement reading GT3_2_LL's 49.5, GT1_target and the
+    // limits reading the next sentence's flags as 0.0/0.1. Accepting "at
+    // least 36", as this did and the String version before it did, let
+    // those through: up to 44 % of heater readings in a day, from 2026-11-04.
     int parse_serial(const char *raw, State::Serial &serial)
     {
         const char *field[IVT490_NO_OF_ITEMS_IN_SENTENCE];
@@ -100,6 +109,11 @@ namespace IVT490
                 return -1;
             }
             p = sep + 1;
+        }
+        if (strchr(field[IVT490_NO_OF_ITEMS_IN_SENTENCE - 1], ';') != nullptr)
+        {
+            LOG_ERROR("Received raw string had more than 37 fields: two sentences run together");
+            return -2;
         }
 
         auto f = [&field](int i) { return (float)atof(field[i]); };

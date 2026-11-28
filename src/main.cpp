@@ -372,6 +372,9 @@ bool publish_state_doc(char *topic, size_t capacity)
 #endif
 char serial_line[SERIAL_LINE_BUFFER_SIZE];
 uint32_t serial_overflows = 0;
+// Sentences parse_serial refused: too few fields (a fragment ended by the
+// read's timeout), or more than 37. The previous state stands.
+uint32_t serial_rejects = 0;
 
 void setup()
 {
@@ -462,6 +465,7 @@ void setup()
 
                     if (parse_serial(raw, app_state.ivt490.serial) < 0)
                     {
+                      serial_rejects++;
                       LOG_ERROR("Failed parsing serial message from IVT490!");
                       return;
                     }
