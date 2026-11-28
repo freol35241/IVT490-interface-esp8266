@@ -43,6 +43,9 @@
 #ifndef DAILY_RESTART_INTERVAL
 #define DAILY_RESTART_INTERVAL (24UL * 3600 * 1000) // milliseconds
 #endif
+#ifndef DIAGNOSTICS_PUBLISH_INTERVAL
+#define DIAGNOSTICS_PUBLISH_INTERVAL 60000 // milliseconds
+#endif
 
 
 reactesp::ReactESP app;
@@ -61,6 +64,8 @@ char base_topic[96];
 // Connection bookkeeping
 uint32_t last_mqtt_attempt = 0;
 uint32_t last_connected = 0;
+uint32_t mqtt_connects = 0;
+uint32_t publish_failures = 0; // publishes the client refused: queue full or low heap
 
 ESP8266WebServer httpServer(80);
 ESP8266HTTPUpdateServer httpUpdater;
@@ -119,6 +124,7 @@ bool mqtt_publish(const char *topic, const char *payload)
   }
   if (mqttClient.publish(topic, 0, false, payload) == 0)
   {
+    publish_failures++;
     LOG_ERROR("Publish refused (queue full or low heap): ", topic);
     return false;
   }
@@ -140,6 +146,7 @@ void onMqttConnect(bool sessionPresent)
   subscribe("/controller/set/indoor_temperature_actual");
   subscribe("/controller/set/outdoor_temperature_offset");
   subscribe("/controller/set/operating_mode");
+  mqtt_connects++;
   mqtt_ready = true;
 }
 
@@ -379,6 +386,54 @@ uint32_t serial_rejects = 0;
 // destroyed sentences before its buffers were sized for one. Expect 0.
 uint32_t serial_rx_overflows = 0;
 
+// Board health, on its own subtree so nothing that reads ivt490/state or
+// controller/state sees it. The topics are the ones the PubSubClient firmware
+// published, plus serial_rx_overflows.
+void publish_diagnostics()
+{
+  if (!mqtt_ready)
+  {
+    return;
+  }
+
+  char topic[160];
+  char value[48];
+  struct
+  {
+    const char *name;
+    uint32_t value;
+  } numbers[] = {
+      {"free_heap", ESP.getFreeHeap()},
+      {"max_free_block", ESP.getMaxFreeBlockSize()},
+      {"heap_fragmentation", ESP.getHeapFragmentation()},
+      {"uptime_s", millis() / 1000},
+      {"mqtt_connects", mqtt_connects},
+      {"publish_failures", publish_failures},
+      {"oversize_skips", oversize_skips},
+      {"serial_overflows", serial_overflows},
+      {"serial_rejects", serial_rejects},
+      {"serial_rx_overflows", serial_rx_overflows},
+      {"state_doc_peak", state_doc_peak},
+  };
+  for (auto &n : numbers)
+  {
+    snprintf(topic, sizeof(topic), "%s/diagnostics/%s", base_topic, n.name);
+    snprintf(value, sizeof(value), "%lu", (unsigned long)n.value);
+    if (!mqtt_publish(topic, value))
+    {
+      return;
+    }
+  }
+
+  snprintf(topic, sizeof(topic), "%s/diagnostics/wifi_rssi", base_topic);
+  snprintf(value, sizeof(value), "%d", WiFi.RSSI());
+  mqtt_publish(topic, value);
+
+  snprintf(topic, sizeof(topic), "%s/diagnostics/reset_reason", base_topic);
+  strlcpy(value, ESP.getResetReason().c_str(), sizeof(value));
+  mqtt_publish(topic, value);
+}
+
 void setup()
 {
   Serial.begin(115200);
@@ -450,6 +505,9 @@ void setup()
                  // Control boiler (GT3_2 emulator)
                   GT3_2_emulator.set_target_value(control_values.GT3_2);
  });
+
+  // Board diagnostics
+  app.onRepeat(DIAGNOSTICS_PUBLISH_INTERVAL, publish_diagnostics);
 
   // Serial listener to IVT490
   app.onAvailable(ivtSerial, []()
