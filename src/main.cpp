@@ -321,6 +321,9 @@ char serial_line[SERIAL_LINE_BUFFER_SIZE];
 size_t serial_line_len = 0;
 bool serial_line_overflowed = false;
 uint32_t serial_overflows = 0;
+// Sentences parse_serial refused: too few fields, or more than 37 (two
+// sentences glued together by lost bytes). The previous state stands.
+uint32_t serial_rejects = 0;
 
 // Publish `root` as one JSON blob on `topic`, then each leaf on its own
 // subtopic, recursing into nested objects (which also get their own blob).
@@ -411,6 +414,7 @@ void publish_diagnostics()
       {"publish_failures", publish_failures},
       {"oversize_skips", oversize_skips},
       {"serial_overflows", serial_overflows},
+      {"serial_rejects", serial_rejects},
       {"state_doc_peak", state_doc_peak},
   };
   for (auto &n : numbers)
@@ -540,6 +544,7 @@ void setup()
 
                     if (parse_serial(raw, app_state.ivt490.serial) < 0)
                     {
+                      serial_rejects++;
                       LOG_ERROR("Failed parsing serial message from IVT490!");
                       return;
                     }
