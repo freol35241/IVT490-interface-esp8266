@@ -53,8 +53,7 @@ The following have defaults in `src/main.cpp` and can be overridden in `config.h
 | Macro | Default | What |
 |---|---|---|
 | `OTA_USERNAME` | `"admin"` | User name for the HTTP update page |
-| `MQTT_BUFFER_SIZE` | `2048` | Largest MQTT packet, which must hold the `ivt490/state` blob plus its topic |
-| `MQTT_KEEPALIVE_S` | `15` | MQTT keepalive, seconds |
+| `STATE_JSON_BUFFER_SIZE` | `2048` | Largest state blob, which must hold the `ivt490/state` document |
 | `MQTT_RECONNECT_INTERVAL` | `5000` | Milliseconds between MQTT connection attempts |
 | `CONNECTIVITY_WATCHDOG_TIMEOUT` | 5 minutes | Restart if Wi-Fi or MQTT has been down this long |
 | `DAILY_RESTART_INTERVAL` | 24 hours | Unconditional restart |

@@ -90,9 +90,11 @@ All communication during runtime happens via MQTT. Every topic below starts with
   | `free_heap`, `max_free_block`, `heap_fragmentation` | Heap state, bytes and percent |
   | `uptime_s` | Seconds since boot |
   | `mqtt_connects` | MQTT connections made since boot |
-  | `publish_failures` | Publishes the client refused; each one drops the connection to resync |
-  | `oversize_skips` | Publishes skipped because they would not fit `MQTT_BUFFER_SIZE` or the state document |
+  | `publish_failures` | Publishes the MQTT client refused (send queue full, or low heap); the rest of that burst is skipped |
+  | `oversize_skips` | State blobs skipped because they would not fit `STATE_JSON_BUFFER_SIZE` or the state document |
   | `serial_overflows` | Serial lines longer than the line buffer, dropped |
+  | `serial_rejects` | Sentences that did not parse: too few fields (cut short) or more than 37 |
+  | `serial_rx_overflows` | Lines dropped because the serial receive buffer was full and bytes were lost; expect 0 |
   | `state_doc_peak` | Most bytes the state document has used |
   | `wifi_rssi` | dBm |
   | `reset_reason` | Text, as reported by the ESP8266 |
