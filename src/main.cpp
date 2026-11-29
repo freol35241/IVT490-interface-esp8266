@@ -516,8 +516,11 @@ void setup()
                     serial_line[n] = '\0';
                     if (ivtSerial.overflow()) // reads and clears the flag
                     {
+                      // Bytes are missing from this line, possibly inside a
+                      // field where the separator count cannot show it: drop it.
                       serial_rx_overflows++;
-                      LOG_ERROR("SoftwareSerial dropped bytes: its buffer was full");
+                      LOG_ERROR("SoftwareSerial dropped bytes: its buffer was full, line dropped");
+                      return;
                     }
                     if (n == sizeof(serial_line) - 1)
                     {
